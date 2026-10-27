@@ -4,6 +4,36 @@ What changed between versions of this architecture, newest first. Each entry
 links to its full snapshot under [`iterations/`](iterations/); the
 [README](README.md) always describes the current version only.
 
+## v5 — 2026-10-27
+
+[Full snapshot](iterations/v5-2026-10-27.md)
+
+**Skills become the primary capability surface. One index serves skills and tools, and every harness connects the same way.**
+
+- **Replaced:** OpenViking was replaced by a **plugin catalogue** on 2026-10-10.
+  - It ingests Claude Code plugin marketplaces from git every hour.
+  - Search is hybrid (BM25 plus `bge-m3`) over about 3,650 records.
+  - Retrieval is search → read, with no install step on the client.
+- **Added: skills and tools in one index.** Catalogue search also returns gateway tools with their call forms, and `read` on a tool returns its schema. A skill → tool dependency audit catches skills broken by tool removals.
+- **Changed: skills first, MCP sparingly.** The default for a new capability is now a skill driving a well-known CLI. An MCP server is kept only in five cases:
+  - the client has no shell;
+  - the service is on the LAN or a host, or keeps a session;
+  - the credential must stay off the client;
+  - it is one of the operator's own services with no CLI;
+  - it shapes a large or awkward response.
+
+  About a dozen upstreams were retired, including all object-storage servers.
+- **Changed: core group.** Clients now preload about 70 tool names (about 1,400 tokens) instead of about 930 (about 20,000 tokens), both measured. The long tail goes through the toolbox's `call_tool`. The broad namespace stays as the permission boundary.
+- **Added: one connection protocol for every harness.** One server, one credential and one group, chosen by context cost. Claude Code, Codex and OpenCode are configured from it.
+- **Added: hosted clients through a Cloudflare MCP portal.** The portal does OAuth with dynamic client registration, and it only exposes narrow groups.
+- **Added: personal memory on the gateway.** It runs on Qdrant plus `bge-m3`, one container per user, with a namespace-restricted household instance.
+- **Changed: file staging is reached through a skill.** An agent harness now also runs on the gateway host itself.
+- **Recorded: open problems.**
+  - Hosted-client connections are unreliable, and the cause is on the platform side.
+  - The stack has no UI.
+  - A survey of third-party tools found a **skills gap**: aggregators have no notion of skills, and registries deliver by install, capped well below this scale. None indexes skills and tools together.
+- **Unchanged:** the aggregator, the tailnet backbone and tunnel ingress, the federated remote-site gateway, and the LAN device tier.
+
 ## v4 — 2026-08-13
 
 [Full snapshot](iterations/v4-2026-08-13.md)

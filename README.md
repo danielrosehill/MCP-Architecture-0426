@@ -4,9 +4,9 @@ Living documentation of the MCP (Model Context Protocol) deployment architecture
 
 This repository describes the **current** architecture. Dated snapshots of earlier iterations live under [`iterations/`](iterations/), and a version-to-version diff in [`CHANGELOG.md`](CHANGELOG.md) — the README is kept clean of changelog so it always shows the latest model.
 
-![Federated MCP control surface](diagrams/v4/1-federated-sites.png)
+![Skills first, one index, one connection](diagrams/v5/1-one-index.png)
 
-**Current version: v4** ([snapshot](iterations/v4-2026-08-13.md)) — independently useful site gateways can federate into the primary gateway, while broad single-user reach is kept context-efficient through deferred tool discovery and OpenViking.
+**Current version: v5** ([snapshot](iterations/v5-2026-10-27.md)) — skills are the primary capability surface. A plugin catalogue indexes skills *and* gateway tools in one search, MCP servers are kept only for what a skill and a shell can't do, and every agent harness connects the same way. Open: hosted-client reliability, a UI, and a skills gap in third-party tools.
 
 ## What this repo is
 
@@ -16,67 +16,84 @@ The architecture is a **work in progress** that is updated periodically. Approac
 
 ## Goals
 
-The end goal — not yet fully realised — is an MCP deployment **decoupled from any single agentic framework**. Today, much of it is consumed via Claude (Code and claude.ai), but the design intent is that the MCP servers, aggregation layer, and supporting services should be reusable from any compliant client.
+The end goal — not yet fully realised — is a capability layer **decoupled from any single agentic framework**: one set of skills and tools, reachable from any device and any AI client. By v5 that holds for every shell-capable agent harness (Claude Code, Codex, OpenCode). It does not yet hold reliably for hosted chat clients (see [Open problems](#open-problems)).
 
 The recurring problem areas this architecture is trying to address:
 
+- **Context cost** — thousands of skills and hundreds of tools must be available without being loaded.
+- **Tool and skill discovery** — finding the right procedure and the right tool for a task in one step.
+- **Authentication** — one credential per client, and auth that hosted clients can complete unaided.
 - **File transfer** — MCP's JSON-RPC has no binary channel; tools that take file paths assume server-local filesystems.
-- **Authentication** — managing OAuth, tokens, and per-account scoping across many providers and machines.
-- **Tool discovery** — finding the right tool across dozens of servers without overwhelming the model's context.
-- **Aggregation vs. direct connection** — when to multiplex through an aggregator and when a direct client connection is simpler.
 
 ## Current architecture
 
-### Primary-site aggregator
+### Two kinds of capability, one gateway host
 
-A primary MCP aggregator runs on the home LAN. It is the default destination for SaaS, infrastructure and device-level MCP servers, and the normal connection point for the operator's clients.
+| | **Skills** | **MCP tools** |
+|---|---|---|
+| What | Procedures, conventions and worked sequences (SKILL.md), packaged in Claude Code plugins | Callable operations on services the agent can't or shouldn't reach directly |
+| Source | Plugin marketplaces (git), synced hourly | Upstream MCP servers behind one aggregator |
+| Served by | Plugin catalogue (an MCP server) | MCP Jungle |
+| Default for new capability | **Yes** — a skill driving a well-known CLI | Only for the five cases below |
 
-Hosts connections to remote SaaS APIs (Google Workspace, Replicate, Pinecone, Meno, etc.) and to infrastructure services on the Docker network (e.g., PostgreSQL for conversation records). The aggregation layer is **MCP Jungle** (formerly MetaMCP).
+Both are reached through **one MCP endpoint**: the catalogue is itself an upstream of the aggregator.
 
-The word *primary* is deliberate. v4 no longer assumes that one gateway must fan out directly to every device everywhere. A remote physical site may run its own small gateway and register that gateway as one upstream of the primary. The primary remains the operator-facing control surface; the remote gateway owns local fan-out and can remain useful to clients at that site if the WAN or primary site is unavailable.
+### Plugin catalogue: one index for skills and tools
 
-### Workstation — direct connections only
+The catalogue replaced the OpenViking skill server of v3–v4 on 2026-10-10.
 
-There is **no workstation-local aggregator**. The desktop client makes **direct point-to-point connections** to the small set of servers that genuinely have to run locally:
+- **Ingests plugin marketplaces**, not loose documents. Six marketplaces (~275 plugins as of 2026-10-27) are cloned and re-synced hourly in-process. A plugin may nest skills, commands, agents and MCP server declarations at any depth; all of them become records (~3,650).
+- **Hybrid search** — BM25 keyword ranking plus `bge-m3` embeddings, local first with an identical hosted model as fallback. No LLM summarisation, so the plane costs effectively nothing to run.
+- **Search → read.** `search` returns ranked ids. `read` returns one file; supporting files are read by their own id. Nothing is installed on the client.
+- **Tools are records too.** `search` returns a separate short `tools` list, each with the exact form to call it; `read` on a tool returns its input schema. One question — "how is X done here?" — returns both the procedure and the tool.
+- **Skill → tool dependencies are tracked.** Each skill record lists the tools it references, and an audit finds skills that call tools which no longer exist.
+- **Health is checked against the source** (the clones and manifests), not the index's own bookkeeping.
 
-- MCPs that require **local device access** (e.g., Blender, Revit, anything driving local desktop software).
-- MCPs that need **direct local filesystem access** and have no remote-file-transfer story.
-- MCPs that are simply **too cumbersome to configure remotely** (e.g., transcription tools expecting local audio hardware).
+### Skills first, MCP sparingly
 
-Everything else lives on the LAN aggregator.
+The default for a new capability is a skill that assumes a well-known CLI is installed (`gh`, `aws`, `rclone`, `wrangler`, `vercel`, `hf`, `modal` …). Agents already know these tools; the skill adds the local conventions; credentials come from a secrets manager at run time.
 
-### File staging — MinIO on the LAN server
+An MCP server stays, or is added, only when:
 
-File transfer for MCP tools is handled by **MinIO** running on the LAN VM:
+1. **the client can't run a shell** (hosted chat clients);
+2. **the service lives on the LAN or a host, or keeps a session** (home automation, a label printer, host control, a messaging session);
+3. **the credential must not sit on the client**;
+4. **it is one of the operator's own services with no CLI** (catalogue, memory, notebook, repository index, inventory); or
+5. **it shapes a large or awkward response**, or wraps a complicated multi-step operation.
 
-- **S3-compatible API** accessible from inside and outside the LAN.
-- **Presigned URLs** for clients without filesystem access (phones, browsers, remote agents).
-- **Lifecycle / retention policies** auto-prune temporary staging artifacts so storage doesn't accumulate.
+When a skill and an MCP server both cover an operation, **one route wins** and the other is excluded or deregistered.
 
-This replaces an earlier lightweight HTTP staging microservice (see [`iterations/v1-2026-04-26.md`](iterations/v1-2026-04-26.md)).
+### Context: small native list, long tail on demand
 
-### Progressive discovery — toolbox and skill server
+Deferred tool loading hides schemas, not names. The broad personal namespace (~830 tools) would cost ~20,000 tokens of names per session (measured). Clients instead connect to a **core group** of ~70 natively listed tools (~1,400 tokens, measured): the catalogue and toolbox meta-tools, personal memory, two host-control tools, and every tool used in five or more sessions. Everything else is called through the toolbox's `call_tool`, with the name and schema supplied by the catalogue. A scan of 1,721 sessions found the top 150 tools cover 92.5% of tool uses.
 
-An aggregated catalog large enough to be worth having is also large enough that loading every tool definition into every session becomes the dominant context cost. Configuring per project which servers to attach is the obvious alternative, and it is both time-consuming to maintain and inflexible the moment a session needs something the list did not anticipate.
+Three controls stay distinct:
 
-A **skill server** answers the procedural part of this problem. It holds skills, procedures and conventions and serves them **on demand**: the agent searches for what the task needs and retrieves only that, rather than mounting everything up front.
+1. **Namespace membership controls reachability** — the broad personal namespace is the permission boundary.
+2. **The core group controls which names are preloaded.**
+3. **The catalogue controls what enters context** — one skill, one schema, on demand.
 
-The implementation in use is [**OpenViking**](https://github.com/volcengine/OpenViking), a context database that treats memory, resources and skills as a traversable filesystem addressed by `viking://` URIs, with tiered retrieval — abstracts first, full content only when asked for.
+![The delta against third-party tools](diagrams/v5/2-skills-gap.png)
 
-Tool discovery itself uses a separate **toolbox meta-MCP**. Its four bootstrap tools let an agent list servers, list matching tools, request full schemas only for selected tools, and invoke them. OpenViking therefore does not replace the gateway or act as the tool router: it retrieves the know-how for using capabilities, while the toolbox progressively reveals and calls the capabilities themselves.
+### One connection protocol for every harness
 
-**Skill server and aggregator are complementary, not competing:**
+1. **One server, one credential.** A harness connects to the gateway only; tailnet membership is the credential.
+2. **One group, chosen for context cost** — the ~70-tool core group for harnesses that defer schemas; the four-tool toolbox group for harnesses that load every schema eagerly.
+3. **The catalogue is the index.** Skills are searched and read, never installed.
 
-| | **MCP aggregator** | **Toolbox** | **OpenViking** |
-|---|---|---|---|
-| Supplies | Reachable tools | Deferred tool discovery and invocation | Procedures and conventions |
-| Answers | "What am I allowed to reach?" | "What can I call for this task?" | "How is this done here?" |
-| Loading | Namespace exposes the reachable catalog | Selected schemas retrieved on demand | Selected context retrieved on demand |
-| Cost of breadth | Tool names remain a known connection cost | Full schemas paid only when selected | Full procedure paid only when read |
+Claude Code, Codex and OpenCode are all configured from this one protocol; the context cost is server-side, so it is the same in each.
 
-The aggregator gives breadth of access through one endpoint. The toolbox keeps that breadth callable without mounting every detailed schema. OpenViking gives depth of know-how without paying for it up front. A skill describing how to file an invoice is worthless without an invoicing tool to call; a large tool catalog with no procedural layer forces every session to rediscover the same sequences.
+### Hosted clients: OAuth portal, narrow groups
 
-![Single-user namespace and discovery model](diagrams/v4/2-context-efficiency.png)
+Hosted chat clients (ChatGPT, claude.ai) can neither join the mesh nor send a custom header. They reach the gateway through a **Cloudflare MCP portal** doing OAuth with dynamic client registration in front of identity-provider login. Portals are only ever pointed at narrow, purpose-built groups (home automation, inventory, chores, a shared household knowledge store, the podcast pipeline), never at groups containing host control or router tools. A second portal with a stricter identity policy carries the operator's private upstreams.
+
+### Personal memory
+
+Semantic personal memory is a gateway upstream: Qdrant with the same `bge-m3` embeddings, one container per user, namespaces as the unit of organisation. A restricted second instance serves a shared household store from the same database, confined to an allowlist of namespaces.
+
+### File staging
+
+MinIO on the gateway host (since v2): S3 API, presigned URLs for clients without filesystem access, lifecycle rules that prune staged artifacts. Since v5 it is reached through a CLI-backed skill rather than an object-storage MCP server. An agent harness now also runs **on the gateway host**, where files are already local to the tools; staging remains for laptop files.
 
 ### Networking — mesh backbone, tunnel for third-party ingress
 
@@ -137,136 +154,71 @@ A multi-user, organizational or higher-consequence deployment should add, at min
 - auditable tool calls and approval gates for destructive or physical actions; and
 - an explicit policy for which prompts, resources and tools may traverse gateway boundaries.
 
-### Two reference network configurations
+## Open problems
 
-The architecture now distinguishes a baseline deployment from its extended form.
+### Hosted clients are unreliable
 
-#### A. Single-site network
+The ChatGPT connection through the OAuth portal fails more often than it works. Public reports put the fault on the platform side ("OAuth state not found" on callback; intermittent "does not implement OAuth" with no request reaching the server). claude.ai has a long-open token-exchange bug, and its static-header option is a gradual-rollout beta. Moving the gateway to the cloud would not change this.
 
-One site gateway aggregates the MCP servers on one LAN. The operator's agent uses OpenViking to retrieve skills and management procedures, uses the toolbox to reveal only the selected tool schema, and invokes the tool through that gateway.
+### No UI
 
-```mermaid
-flowchart LR
-    User[Operator] --> Agent[AI agent]
-    Agent --> OV[OpenViking<br/>skills and management context]
-    Agent --> Box[Toolbox<br/>deferred schemas]
-    Box --> GW[Site MCP gateway]
-    GW --> HA[Home Assistant]
-    GW --> Infra[LAN infrastructure]
-    GW --> Devices[Local devices]
-```
+There is nowhere to log in and see when the catalogue last synced, which skills it exposes, or which upstreams are healthy. All of it is reachable only through MCP tools.
 
-This is the v3-style single-network model expressed with the v4 distinction between procedural discovery, schema discovery and execution.
+### The skills gap in third-party tools
 
-#### B. Extended managed-site network
+A survey on 2026-10-27 (~20 MCP gateways, ~12 skills registries, ~12 chat UIs, ~20 integration-first SaaS products) found two product categories, and this stack is a third shape:
 
-The extended model repeats the same site unit behind a primary management surface. Each on-prem location has a site gateway and, in the idealized design, a site-local OpenViking instance. The primary gateway registers each site gateway as one upstream. Gateway-to-gateway execution runs over **Tailscale**, where machine identity authenticates the peers and restrictive ACLs or grants authorize only the necessary source, destination and port.
+| Capability | This stack | Best third-party equivalent found |
+|---|---|---|
+| Ingests plugin marketplaces | Yes, hourly from git | [LiteLLM Skills Gateway](https://docs.litellm.ai/docs/skills_gateway) re-serves `marketplace.json` for installation; [Obot](https://github.com/obot-platform/obot) syncs git repos of SKILL.md folders |
+| Search across thousands of skills | Hybrid, ~3,650 records | Small single-purpose servers only; the MCP Skills extension (SEP-2640) defines enumeration, not search |
+| Delivery | Read on demand over MCP, any client | Install or upload, capped well below this scale in hosted clients; [Archestra](https://github.com/archestra-ai/archestra) serves skills over MCP in beta |
+| Skills and tools in one index | Yes | None — aggregators index tools, registries index skills |
+| Skill → tool dependency tracking | Yes | None |
+| Ops UI | **No** | Obot, LiteLLM, [MCPHub](https://github.com/samanhappy/mcphub), MCP Jungle's early dashboard |
+| Turnkey hosted-client OAuth | Via portal, unreliable | Many offer it; reliability is platform-limited for all |
 
-```mermaid
-flowchart LR
-    Agent[AI agent] --> POV[Primary OpenViking<br/>global capability tree]
-    Agent --> Box[Toolbox]
-    Box --> PGW[Primary MCP gateway]
-
-    subgraph S1[Managed site 1]
-      OV1[Site OpenViking] -. skills, manifests,<br/>runbooks and health .-> GW1[Site MCP gateway]
-      GW1 --> T1[Local MCP servers]
-    end
-
-    subgraph SN[Managed site N]
-      OVN[Site OpenViking] -. skills, manifests,<br/>runbooks and health .-> GWN[Site MCP gateway]
-      GWN --> TN[Local MCP servers]
-    end
-
-    OV1 -. ingest abstracts .-> POV
-    OVN -. ingest abstracts .-> POV
-    PGW -->|MCP over tailnet<br/>device identity + ACL| GW1
-    PGW -->|MCP over tailnet<br/>device identity + ACL| GWN
-```
-
-The number of managed sites is logically unbounded: each new site contributes one gateway upstream, one origin prefix and one capability subtree. “Unbounded” is a topology property, not a claim of infinite operational capacity. Real limits appear in catalog cardinality, synchronization lag, ACL and credential administration, observability, latency, upgrade coordination and failure isolation.
-
-The current Orange Pi does **not** run site-local OpenViking because of memory pressure. The diagram intentionally documents the target architecture rather than freezing that hardware compromise into the design.
-
-OpenViking does not need to proxy tool execution. It is the progressive discovery and management-knowledge plane:
-
-- each site publishes capability manifests, skills, runbooks, naming/provenance and health or recovery context;
-- an ingest process mirrors lightweight site abstracts and selected resources into the primary OpenViking tree;
-- the agent searches one global tree, then reads only the selected site's full procedure;
-- management skills identify the relevant gateway-admin tools and safe sequence, while those MCP tools—not OpenViking itself—perform registration, health checks or remediation; and
-- the site-local catalog remains usable by local agents when disconnected from the primary site.
-
-This synchronization is an architectural integration layer; it does not assume that OpenViking provides native multi-node federation or multi-master replication.
-
-### Progressive discovery to execution
-
-An idealized request flows as follows:
-
-1. The user states an intent to an AI agent without naming a site or tool.
-2. The agent searches the primary OpenViking catalog. It initially receives lightweight capability abstracts, site provenance, skill URIs and tool locators—not every runbook or schema.
-3. The agent reads the one selected skill. That resource supplies the procedure, constraints, required authorization surface, approval rules, verification steps and namespaced tool locator.
-4. If fresh site-specific state is required, the agent retrieves the relevant manifest or health context from the site management subtree.
-5. The agent uses the toolbox to list or resolve the candidate tool, requests only its detailed schema, and invokes it.
-6. The primary gateway enforces the user's namespace and routes the namespaced call over Tailscale to the chosen on-prem gateway.
-7. The site gateway invokes the local MCP server; the result returns along the same route.
-8. The agent verifies the outcome and may store a durable observation or improved procedure in OpenViking.
-
-The context expands progressively: **capability abstract → one skill → one schema → one result**. The agent never needs every site's tools, schemas and operational handbook in the active prompt.
+The field is ahead only on a UI and on OAuth that does not work reliably anyway; everything distinctive is in the skills plane. Directions under evaluation: a self-hosted chat UI that connects with a static header ([LibreChat](https://github.com/LibreChat-AI/LibreChat), [Open WebUI](https://github.com/open-webui/open-webui)); a small ops dashboard; serving the MCP Skills extension alongside search; a time-boxed platform trial. Full detail in the [v5 snapshot](iterations/v5-2026-10-27.md).
 
 ## Design rationale
 
 ### Client portability
 
-Centralising MCPs on a network-hosted VM rather than on any single client device means the tool surface is available to any compliant AI client — desktop apps, CLI tools, remote agents — without per-client configuration. New clients just point at the aggregator.
+Centralising skills and tools on a network host rather than on any client means the capability surface is available to any compliant client without per-client installation. A new harness gets one server entry and one rule: search the catalogue first.
 
 ### Location flexibility
 
-One overlay address reaches the same MCP servers from the LAN, from a café, or from a phone — no VPN juggling, no port forwarding, and no split-horizon DNS to keep local traffic local. "Where am I?" stops being an input to the client's configuration.
+One overlay address reaches the same gateway from the LAN, from a café, or from a phone — no VPN juggling, no port forwarding, no split-horizon DNS.
 
-### Mitigating tool bloat and context load
+### Paying for breadth only when it is used
 
-Two mechanisms attack this from opposite directions.
+A wide namespace is not a wide prompt. Reachability is set by the namespace, preloaded names by the core group, and everything else enters context one search result, one skill and one schema at a time. The progression for a request is **search → one skill → one tool schema → one call → one result**.
 
-**Hierarchical aggregation** reduces the tool *count* reaching any one client:
+### Fewer moving parts per capability
 
-- LAN devices expose focused, narrow tool sets.
-- The LAN aggregator/gateway composes device tools into logical groups.
-- The VM aggregator presents a curated surface to clients.
-- The workstation handles only the exceptions that genuinely need local access — and now does so via direct connections rather than a second aggregator layer.
+Skills over CLIs replaced a dozen MCP servers in v5. Each retired server is one less process to run, upgrade and debug, and one less route for the agent to choose between.
 
-**Progressive retrieval** reduces everything else. The toolbox reveals detailed tool schemas only as they are selected, while OpenViking hands over only the instructions, conventions and worked sequences that the current task asks for.
+### Single-user trust domain
 
-Together they keep a client's context window free of both hundreds of irrelevant tools and thousands of words of irrelevant procedure.
-
-### Single-user namespace model
-
-This deployment mostly serves one operator, so its default namespace behaves as a **super-namespace**: nearly every owned capability is reachable from one client connection, including the federated remote site. That breadth is intentional. It avoids per-project MCP declarations and allows an exploratory session to discover a capability that was not anticipated when the session began.
-
-A second, narrower namespace may intentionally duplicate some of those tools. The duplicate membership is not waste or a tool-organization technique; it creates a separate authentication and policy surface for another person or context. A household namespace, for example, can expose Home Assistant and shared utilities without exposing the operator's business, infrastructure or host-control catalog. The broad personal namespace does not need to shrink to make that possible.
-
-Three controls must remain distinct:
-
-1. **Namespace membership controls reachability.** It answers which principal or trust context may access a server or tool.
-2. **The toolbox controls schema loading.** A minimal four-tool endpoint progressively lists, describes and invokes tools from the broad catalog.
-3. **OpenViking controls procedural context.** It progressively retrieves the relevant skill, procedure or convention through `find`/`search` and `read`.
-
-The result is a wide control surface without requiring the full tool schemas and operational handbook to be resident in every prompt. There is still a known cost for advertising tool names in a broad namespace; clients requiring the smallest possible bootstrap context can connect to the toolbox-only namespace instead.
+This deployment serves one primary operator, who accepts a large personal trust domain (see the security limits under federation above). Narrower groups exist to create separate auth surfaces for other people and hosted clients, not to organise tools.
 
 ## Component map
 
-The generic role, and what currently fills it:
-
 | Role | Implementation | Notes |
 |---|---|---|
-| MCP aggregation | [MCP Jungle](https://github.com/mcpjungle/mcpjungle) | One endpoint, per-upstream namespacing. Formerly MetaMCP. |
-| Deferred tool discovery | Toolbox meta-MCP | Four bootstrap tools: list servers/tools, describe selected schemas, invoke. |
-| Skill server | [OpenViking](https://github.com/volcengine/OpenViking) | Progressive retrieval of skills, procedures and conventions; `viking://` URIs. |
-| Overlay mesh (backbone) | Tailscale | Default path between all owned machines. |
+| MCP aggregation | [MCP Jungle](https://github.com/mcpjungle/mcpjungle) | One endpoint, per-upstream namespacing, groups as permission boundaries. |
+| Skills and tool index | Plugin catalogue (custom MCP server) | Hourly git sync of plugin marketplaces; hybrid BM25 + `bge-m3`; skills and tools in one search. Replaced OpenViking 2026-10-10. |
+| Deferred tool calls | Toolbox meta-MCP | list servers / list tools / describe / call; the long tail behind the core group. |
+| Embeddings | `bge-m3` (local Ollama, hosted fallback) | Shared by the catalogue and personal memory. |
+| Personal memory | Custom MCP server on Qdrant | One container per user; a namespace-restricted household instance. |
+| Overlay mesh (backbone) | Tailscale | Default path and credential between owned machines. |
 | Public ingress | Cloudflare Tunnel + Access | For clients that can join neither the mesh nor send headers. |
-| File staging | MinIO | S3 API, presigned URLs, lifecycle policies. |
+| Hosted-client auth | Cloudflare MCP portals | OAuth + DCR in front of identity-provider login; narrow groups only. |
+| Secrets | Hosted secrets manager | Injected at run time; nothing in dotfiles or configs. |
+| File staging | MinIO | Presigned URLs, lifecycle policies; via a skill since v5. |
 | Device tier | Home Assistant, OPNsense, NAS, SBCs | Narrow, device-local tool sets. |
 | Remote-site tier | MCP Jungle on an Orange Pi | One site endpoint; local fan-out; origin-preserving double prefixes. |
-| Primary clients | Claude Code, claude.ai | Design intent is client-agnostic; see Goals. |
+| Clients | Claude Code, Codex, OpenCode; ChatGPT and claude.ai via portal | One connection protocol for every harness. |
 
 ## Iterations
 
@@ -274,26 +226,18 @@ Dated snapshots of earlier versions of this architecture live in [`iterations/`]
 
 ## Diagrams
 
-Diagrams are kept under [`diagrams/`](diagrams/), versioned in step with the iterations. v4 diagrams include editable Typst source alongside rendered PNGs:
+Diagrams are kept under [`diagrams/`](diagrams/), versioned in step with the iterations. v4 and v5 diagrams include editable Typst source alongside rendered PNGs:
 
+- `diagrams/v5/1-one-index.typ` / `.png` — sources, gateway host (catalogue, aggregator, memory, staging) and clients
+- `diagrams/v5/2-skills-gap.typ` / `.png` — MCP aggregators vs skills registries vs this stack
 - `diagrams/v4/1-federated-sites.typ` / `.png` — primary-to-remote gateway federation, local fan-out and trust warning
 - `diagrams/v4/2-context-efficiency.typ` / `.png` — super-namespace, overlapping auth surface, toolbox and OpenViking
-- `diagrams/v3/1-clean.png` — v3 architecture: mesh backbone, tunnel ingress, skill server alongside the aggregator
-- `diagrams/v3/2-single-server-variant.png` — same model drawn with the aggregator and skill server on one host, which is how they are in fact co-located
+- `diagrams/v3/` — mesh backbone, tunnel ingress, skill server alongside the aggregator
 - `diagrams/v2/` — tunnel-and-mesh-as-peers model, with the split-horizon anti-hairpin annotation
 - `diagrams/v1/` — earlier two-tier model with workstation-local aggregator and HTTP staging service
 
-v1–v3 diagrams were generated with **Nano Banana 2** (`fal-ai/nano-banana-2`) via Fal AI. v4 diagrams are reproducible Typst sources rendered with Typst 0.14.
+v1–v3 diagrams were generated with **Nano Banana 2** (`fal-ai/nano-banana-2`) via Fal AI. v4–v5 diagrams are reproducible Typst sources rendered with Typst 0.14.
 
 ## Architecture as code
 
-The narrative and diagrams are backed by a versioned architecture model under [`architecture/`](architecture/):
-
-- [`architecture/v4/model.yaml`](architecture/v4/model.yaml) — canonical component, namespace, relationship, invariant and security model;
-- [`architecture/v4/topology.md`](architecture/v4/topology.md) — GitHub-rendered Mermaid deployment and control-flow view; and
-- [`architecture/v4/context-efficiency.md`](architecture/v4/context-efficiency.md) — GitHub-rendered Mermaid authorization and progressive-discovery view.
-- [`architecture/v4/single-site.md`](architecture/v4/single-site.md) — baseline single-network deployment;
-- [`architecture/v4/extended-sites.md`](architecture/v4/extended-sites.md) — idealized Tailscale-authenticated `N`-site deployment; and
-- [`architecture/v4/progressive-execution.md`](architecture/v4/progressive-execution.md) — sequence from user intent through discovery and execution.
-
-An ERD was considered but rejected because the important relationships are deployment, trust and control-flow relationships rather than relational data constraints. The YAML graph is the authoritative code representation; Mermaid and Typst are reviewable views, and the prose records rationale.
+The versioned architecture model under [`architecture/`](architecture/) is still at **v4** ([`architecture/v4/model.yaml`](architecture/v4/model.yaml) and its Mermaid views). It describes the federation, namespace and security model, which v5 leaves unchanged; its OpenViking components are superseded by the plugin catalogue described above.
