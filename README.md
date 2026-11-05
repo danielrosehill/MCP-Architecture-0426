@@ -1,5 +1,7 @@
 # MCP Deployment Architecture
 
+> **Update, November 2026:** the implementation of this architecture now lives in [Canopy](https://github.com/danielrosehill/Canopy). These notes are kept for background.
+
 Living documentation of the MCP (Model Context Protocol) deployment architecture used across Daniel Rosehill's agentic AI setup.
 
 This repository describes the **current** architecture. Dated snapshots of earlier iterations live under [`iterations/`](iterations/), and a version-to-version diff in [`CHANGELOG.md`](CHANGELOG.md) — the README is kept clean of changelog so it always shows the latest model.
